@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PropCheck — Property-Based Testing &amp; Counterexample Shrinking Playground</title>
+  <meta name="description" content="Zero-dependency deterministic Property-Based Testing, minimal counterexample shrinking, and SHA-256 verification receipts in your browser." />
+  <style>
+    :root { --bg: #0d1117; --card: #161b22; --border: #30363d; --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff; --ok: #3fb950; --bad: #f85149; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); line-height: 1.5; padding: 24px; }
+    .wrap { max-width: 920px; margin: 0 auto; }
+    h1 { margin: 0 0 6px; font-size: 1.8rem; }
+    .sub { color: var(--muted); margin: 0 0 24px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 20px; margin-bottom: 18px; }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; margin-bottom: 14px; }
+    label { display: flex; flex-direction: column; font-size: 0.85rem; color: var(--muted); gap: 4px; }
+    select, input { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-size: 0.95rem; }
+    button { background: var(--accent); color: #0d1117; border: none; border-radius: 6px; padding: 9px 16px; font-weight: 600; cursor: pointer; }
+    button:hover { opacity: 0.9; }
+    .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 0.8rem; font-weight: 700; }
+    .pass { background: rgba(63,185,80,0.18); color: var(--ok); }
+    .fail { background: rgba(248,81,73,0.18); color: var(--bad); }
+    pre { background: #090d13; border: 1px solid var(--border); border-radius: 8px; padding: 14px; overflow-x: auto; font-size: 0.85rem; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>PropCheck v0.1.0</h1>
+    <p class="sub">Zero-dependency Property-Based Testing, Minimal Counterexample Shrinking &amp; Deterministic SHA-256 Verification Receipts — 100% client-side.</p>
+
+    <div class="card">
+      <div class="row">
+        <label style="flex:1; min-width: 240px;">
+          Preset Property
+          <select id="preset">
+            <option value="sort_idem">Sort Idempotence (PASSES)</option>
+            <option value="sum_lt_100">Buggy Invariant: sum(arr) &lt; 100 (SHRINKS TO [100])</option>
+            <option value="js_sort_bug">Classic JS Bug: arr.sort() is monotonic for integers (SHRINKS)</option>
+            <option value="lru_cap">Buggy Cache: capacity=2 never exceeds 2 keys (SHRINKS)</option>
+          </select>
+        </label>
+        <label>
+          Seed (uint32)
+          <input id="seed" type="number" value="42" />
+        </label>
+        <label>
+          Runs
+          <input id="runs" type="number" value="150" min="1" max="5000" />
+        </label>
+        <button id="runBtn">Run Property Check</button>
+      </div>
+      <div id="status"></div>
+      <pre id="output">Click "Run Property Check" to execute deterministic PBT + shrinking.</pre>
+    </div>
+
+    <div class="card">
+      <strong>CLI &amp; Node.js Library</strong>
+      <pre>npx propcheck demo --seed 42 --runs 100
+npx propcheck run ./my-properties.mjs --seed 1337</pre>
+    </div>
+  </div>
+
+  <script>
+    function mulberry32(seed) {
+      let a = seed >>> 0;
+      return () => {
+        a = (a + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(a ^ (a >>> 15), a | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+
+    function genInt(rng, min, max) {
+      return min + Math.floor(rng() * (max - min + 1));
+    }
+
+    function genArr(rng, minLen, maxLen, minV, maxV) {
+      const len = genInt(rng, minLen, maxLen);
+      return Array.from({ length: len }, () => genInt(rng, minV, maxV));
+    }
+
+    function* shrinkInt(v, min) {
+      if (v <= min) return;
+      yield min;
+      let cur = v;
+      while (cur - min > 1) {
+        const half = min + Math.trunc((cur - min) / 2);
+        if (half === cur) break;
+        yield half;
+        cur = half;
+      }
+      if (v - 1 > min) yield v - 1;
+    }
+
+    function* shrinkArr(arr, minLen, minV) {
+      if (arr.length > minLen) {
+        if (minLen === 0) yield [];
+        const half = Math.max(minLen, Math.floor(arr.length / 2));
+        if (half < arr.length) yield arr.slice(0, half);
+        for (let i = 0; i < arr.length; i++) yield [...arr.slice(0, i), ...arr.slice(i + 1)];
+      }
+      for (let i = 0; i < arr.length; i++) {
+        for (const s of shrinkInt(arr[i], minV)) {
+          const next = arr.slice();
+          next[i] = s;
+          yield next;
+        }
+      }
+    }
+
+    async function sha256Hex(str) {
+      const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+      return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    const PRESETS = {
+      sort_idem: {
+        gen: (rng) => genArr(rng, 0, 12, -200, 200),
+        shrink: (a) => shrinkArr(a, 0, -200),
+        pred: (arr) => {
+          const s1 = [...arr].sort((a, b) => a - b);
+          const s2 = [...s1].sort((a, b) => a - b);
+          return JSON.stringify(s1) === JSON.stringify(s2);
+        }
+      },
+      sum_lt_100: {
+        gen: (rng) => genArr(rng, 1, 14, 0, 300),
+        shrink: (a) => shrinkArr(a, 1, 0),
+        pred: (arr) => arr.reduce((a, b) => a + b, 0) < 100
+      },
+      js_sort_bug: {
+        gen: (rng) => genArr(rng, 2, 10, 0, 200),
+        shrink: (a) => shrinkArr(a, 2, 0),
+        pred: (arr) => {
+          const sorted = [...arr].sort(); // lexicographic bug!
+          for (let i = 1; i < sorted.length; i++) if (sorted[i - 1] > sorted[i]) return false;
+          return true;
+        }
+      },
+      lru_cap: {
+        gen: (rng) => genArr(rng, 1, 12, 0, 5),
+        shrink: (a) => shrinkArr(a, 1, 0),
+        pred: (keys) => {
+          const cache = new Set(); // buggy cache without eviction!
+          for (const k of keys) cache.add(k);
+          return cache.size <= 2;
+        }
+      }
+    };
+
+    document.getElementById('runBtn').addEventListener('click', async () => {
+      const presetKey = document.getElementById('preset').value;
+      const seed = Number(document.getElementById('seed').value) >>> 0;
+      const runs = Math.max(1, Math.min(5000, Number(document.getElementById('runs').value) || 100));
+      const spec = PRESETS[presetKey];
+      const rng = mulberry32(seed);
+      const t0 = performance.now();
+
+      let initial = null, minimal = null, steps = 0, runsDone = 0;
+      for (let i = 0; i < runs; i++) {
+        runsDone = i + 1;
+        const input = spec.gen(rng);
+        if (!spec.pred(input)) {
+          initial = input;
+          minimal = input;
+          let improved = true;
+          while (improved && steps < 200) {
+            improved = false;
+            for (const cand of spec.shrink(minimal)) {
+              if (!spec.pred(cand)) {
+                minimal = cand;
+                steps++;
+                improved = true;
+                break;
+              }
+            }
+          }
+          break;
+        }
+      }
+      const durationMs = Number((performance.now() - t0).toFixed(2));
+      const passed = initial === null;
+      const payload = { tool: 'propcheck/0.1.0', preset: presetKey, seed, runs, runsDone, passed, counterexample: minimal, shrinkSteps: steps };
+      const receiptSha256 = await sha256Hex(JSON.stringify(payload));
+
+      document.getElementById('status').innerHTML = passed
+        ? `<span class="badge pass">PASSED (${runsDone}/${runs} runs in ${durationMs}ms)</span>`
+        : `<span class="badge fail">COUNTEREXAMPLE FOUND &amp; SHRUNK (${steps} shrink steps in ${durationMs}ms)</span>`;
+
+      document.getElementById('output').textContent = JSON.stringify({
+        ...payload,
+        initialCounterexample: initial,
+        durationMs,
+        receiptSha256
+      }, null, 2);
+    });
+  </script>
+</body>
+</html>
