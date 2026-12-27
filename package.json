@@ -1,0 +1,33 @@
+{
+  "name": "propcheck",
+  "version": "0.1.0",
+  "description": "Zero-dependency Node.js 22 ESM property-based testing, minimal counterexample shrinking, micro-benchmarking, and deterministic SHA-256 verification receipts.",
+  "type": "module",
+  "main": "./src/runner.mjs",
+  "exports": {
+    ".": "./src/runner.mjs",
+    "./prng": "./src/prng.mjs",
+    "./generators": "./src/generators.mjs",
+    "./runner": "./src/runner.mjs"
+  },
+  "bin": {
+    "propcheck": "./bin/propcheck.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "keywords": [
+    "property-based-testing",
+    "pbt",
+    "shrinking",
+    "prng",
+    "mulberry32",
+    "benchmark",
+    "verification",
+    "sha256"
+  ],
+  "license": "MIT"
+}
